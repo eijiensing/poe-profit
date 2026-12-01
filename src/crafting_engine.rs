@@ -8,11 +8,17 @@ use crate::importer::{Affix, BaseItem, BaseItemId, ModifierId, ModifierType, Poe
 pub static FORWARD_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static BACKWARD_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static CANDIDATES_GENERATED: AtomicUsize = AtomicUsize::new(0);
+pub static STATES_EXPLORED: AtomicUsize = AtomicUsize::new(0);
+pub static HEAP_PEAK: AtomicUsize = AtomicUsize::new(0);
+pub static RECORDS_PEAK: AtomicUsize = AtomicUsize::new(0);
 
 pub fn reset_perf_counters() {
     FORWARD_CALLS.store(0, AtomicOrdering::Relaxed);
     BACKWARD_CALLS.store(0, AtomicOrdering::Relaxed);
     CANDIDATES_GENERATED.store(0, AtomicOrdering::Relaxed);
+    STATES_EXPLORED.store(0, AtomicOrdering::Relaxed);
+    HEAP_PEAK.store(0, AtomicOrdering::Relaxed);
+    RECORDS_PEAK.store(0, AtomicOrdering::Relaxed);
 }
 
 pub struct RolledModifier {
@@ -112,14 +118,6 @@ impl Currency {
 
     /// Returns predecessor states that could have produced `target` via this
     /// currency, each paired with the probability of that specific transition.
-    ///
-    /// Computes probabilities directly from `eligible_modifier_tiers` (the same
-    /// function `add_modifier_states`/`forward` uses), instead of generating
-    /// candidates and re-running `forward` on each one to see what sticks: for
-    /// Chaos in particular, that used to mean one full `forward` call (itself
-    /// ~`num_eligible` work) per candidate, i.e. `O(num_eligible^2)` - this is
-    /// `O(num_eligible)` since each candidate's probability is now looked up
-    /// directly instead of rediscovered by brute-force simulation.
     fn backward(
         &self,
         poe_data: &PoeData,
@@ -157,9 +155,6 @@ impl Currency {
                     .collect()
             }
             Currency::OrbOfAnnulment => {
-                // Predecessor = target plus one legal modifier that isn't already
-                // present (the mod that was annulled away); annulment removes
-                // uniformly, so the added mod's weighting is irrelevant here.
                 eligible_modifier_tiers(base_item, target, 0)
                     .into_iter()
                     .map(|(_, sm)| {
@@ -170,8 +165,6 @@ impl Currency {
                     .collect()
             }
             Currency::ChaosOrb | Currency::GreaterChaosOrb | Currency::PerfectChaosOrb => {
-                // Predecessor = target with one modifier (the one chaos added)
-                // swapped out for one legal modifier (the one chaos removed).
                 let minimum_modifier_level = self.minimum_modifier_level();
                 let mut edges = Vec::new();
                 for (index, &added) in target.modifiers.iter().enumerate() {
@@ -196,14 +189,24 @@ impl Currency {
             Currency::VaalOrb => todo!(),
         };
 
+        let edges = merge_edges_by_predecessor(edges);
         CANDIDATES_GENERATED.fetch_add(edges.len(), AtomicOrdering::Relaxed);
         edges
     }
 }
 
-/// `item` with the modifier at `index` removed - the structural half of
-/// inverting an "add" operation, shared by the additive-currency and Chaos
-/// backward arms.
+/// Dedupe and add up the probability for the same states
+fn merge_edges_by_predecessor(edges: Vec<(ItemState, f64)>) -> Vec<(ItemState, f64)> {
+    let mut merged: HashMap<StateKey, (ItemState, f64)> = HashMap::new();
+    for (state, probability) in edges {
+        merged
+            .entry(state.key())
+            .and_modify(|(_, total)| *total += probability)
+            .or_insert((state, probability));
+    }
+    merged.into_values().collect()
+}
+
 fn without_modifier_at(item: &ItemState, index: usize) -> ItemState {
     let mut modifiers = item.modifiers.clone();
     modifiers.remove(index);
@@ -216,8 +219,6 @@ fn without_modifier_at(item: &ItemState, index: usize) -> ItemState {
     }
 }
 
-/// `item` with `modifier` appended - the structural half of inverting a
-/// "remove" operation, shared by the Annulment and Chaos backward arms.
 fn with_modifier(item: &ItemState, modifier: StateModifier) -> ItemState {
     let mut modifiers = item.modifiers.clone();
     modifiers.push(modifier);
@@ -230,9 +231,6 @@ fn with_modifier(item: &ItemState, modifier: StateModifier) -> ItemState {
     }
 }
 
-/// What `add_modifier_states` would compute as the probability of adding
-/// `added` to `predecessor`, without constructing the full set of resulting
-/// `ItemState`s - just the one weight and the total.
 fn addition_probability(
     base_item: &BaseItem,
     predecessor: &ItemState,
@@ -253,7 +251,6 @@ fn addition_probability(
     Some((weight as f64 / total_weight) * 100.0)
 }
 
-/// Removes each explicit modifier once, producing one possible state per modifier.
 fn remove_modifier_states(item: &ItemState) -> Vec<ItemState> {
     let removal_count = item.modifiers.len();
     if removal_count == 0 {
@@ -279,13 +276,7 @@ fn remove_modifier_states(item: &ItemState) -> Vec<ItemState> {
         .collect()
 }
 
-/// Finds every (weighting, modifier+tier) pair that could legally be added to
-/// `item` next - respecting the prefix/suffix cap and modifier-family exclusion,
-/// and the item-level floor imposed by whichever currency is being applied.
-///
-/// Shared between `add_modifier_states` (forward) and the annulment/chaos
-/// candidate generation in `backward`, since both need the same "what could
-/// legally be here" computation, just from opposite directions.
+/// Finds every legal (weighting, modifier+tier)
 fn eligible_modifier_tiers(
     base_item: &BaseItem,
     item: &ItemState,
@@ -293,10 +284,6 @@ fn eligible_modifier_tiers(
 ) -> Vec<(u16, StateModifier)> {
     let (prefix_count, suffix_count) = item.prefix_suffix_count(base_item);
 
-    // Computed once per call instead of per-candidate: this is what made the
-    // function (and everything built on it) scale quadratically with the
-    // number of eligible modifiers once `backward()` started calling it
-    // repeatedly per Dijkstra node.
     let forbidden_families: HashSet<_> = item
         .modifiers
         .iter()
@@ -360,7 +347,6 @@ fn eligible_modifier_tiers(
         .collect()
 }
 
-/// Adds one eligible explicit modifier, producing one state per modifier tier.
 fn add_modifier_states(
     base_item: &BaseItem,
     item: &ItemState,
@@ -387,16 +373,6 @@ fn add_modifier_states(
             }
         })
         .collect()
-}
-
-pub enum CraftingAtom {
-    AddModifier,
-    RemoveModifier,
-    RerollStatsWithinTier,
-    AddImplicit,
-    AddSocket,
-    AddCorruptedImplicit,
-    CorruptItem,
 }
 
 // Context of one crafting action
@@ -436,14 +412,6 @@ impl ItemState {
         })
     }
 
-    /// Canonical, order-independent, hashable identity for this state - two
-    /// `ItemState`s reached via different modifier orders but the same resulting
-    /// mods/tiers compare equal here, which is what lets the backward search
-    /// dedupe/memoize instead of re-exploring the same logical item repeatedly.
-    ///
-    /// Backed by a fixed-size array (bounded by the game's own 3-prefix/
-    /// 3-suffix cap) instead of a `Vec`, so computing a key - done on every
-    /// Dijkstra edge - needs no heap allocation.
     pub fn key(&self) -> StateKey {
         let count = self.modifiers.len();
         assert!(
@@ -466,8 +434,6 @@ impl ItemState {
     }
 }
 
-/// The game's own prefix/suffix cap (3 each) - the most modifiers any
-/// `ItemState` this engine handles can have.
 const MAX_STATE_MODIFIERS: usize = 6;
 
 #[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
@@ -479,18 +445,12 @@ pub struct StateKey {
 }
 
 impl StateKey {
-    /// Sentinel for unused trailing slots - only ever written past
-    /// `modifier_count`, so it never collides with a real `(ModifierId, tier)`.
+    // reserved
     const PADDING: (ModifierId, u8) = (ModifierId(u16::MAX), u8::MAX);
 }
 
-/// Defensive backstop against runaway search, not a semantic bound - see the
-/// design discussion around `OrbOfAnnulment`/Chaos branching for why this is
-/// needed at all.
 const MAX_EXPLORED_STATES: usize = 500_000;
 
-/// Every currency `find_likely_path` is willing to use. `VaalOrb` is excluded -
-/// `backward()` (and `forward()`) don't implement it yet.
 const SEARCHABLE_CURRENCIES: [Currency; 13] = [
     Currency::OrbOfTransmutation,
     Currency::GreaterOrbOfTransmutation,
@@ -512,28 +472,30 @@ const SEARCHABLE_CURRENCIES: [Currency; 13] = [
 /// probability-maximizing path is exactly a shortest `-ln` path, and standard
 /// Dijkstra handles the cycles `OrbOfAnnulment`/Chaos introduce (unlike a plain
 /// memoized recursion, which would recurse forever around them).
-struct HeapEntry {
-    distance: f64,
+struct MinHeapEntry {
+    /// `f = g + h` (see `Frontier`) - used only for heap ordering. The
+    /// authoritative `g` lives in `SearchRecord::distance`.
+    priority: f64,
     key: StateKey,
 }
 
-impl PartialEq for HeapEntry {
+impl PartialEq for MinHeapEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.distance == other.distance
+        self.priority == other.priority
     }
 }
-impl Eq for HeapEntry {}
-impl PartialOrd for HeapEntry {
+impl Eq for MinHeapEntry {}
+impl PartialOrd for MinHeapEntry {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-impl Ord for HeapEntry {
+impl Ord for MinHeapEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Reversed so `BinaryHeap` (a max-heap) pops the smallest distance first.
+        // Reversed so `BinaryHeap` (a max-heap) pops the smallest priority first.
         other
-            .distance
-            .partial_cmp(&self.distance)
+            .priority
+            .partial_cmp(&self.priority)
             .unwrap_or(Ordering::Equal)
     }
 }
@@ -541,25 +503,60 @@ impl Ord for HeapEntry {
 /// One directional Dijkstra search: distance, state, and finalization status
 /// per state, consolidated into a single map lookup instead of three parallel
 /// `distance`/`nodes`/`visited` collections.
+/// Admissible A* heuristic: the minimum possible remaining `-ln(probability)`
+/// cost to shrink from `current_count` modifiers down to `goal_count`.
+///
+/// `OrbOfAnnulment` is the *only* currency that reduces modifier count, and its
+/// removal probability is always exactly `1/count` (uniform over whatever is
+/// present) - deterministic, not just bounded. So if `current_count >
+/// goal_count`, any valid path needs at least `current_count - goal_count`
+/// annulments, and since `ln` is increasing, wandering to an even higher count
+/// first (e.g. via more Annulment/Chaos detours) before coming back down only
+/// makes those terms larger. A direct monotonic descent through
+/// `current_count, current_count-1, ..., goal_count+1` is therefore provably
+/// the cheapest possible sequence of the removals alone, which is why this is
+/// a valid lower bound on the true remaining cost (which may need more, for
+/// other operations to land on the exact right modifiers) - not just a guess.
+///
+/// Not proven *consistent* (a specific single weighted modifier can
+/// legitimately dominate its tier's eligible pool), so the search
+/// supports reopening closed states rather than assuming monotonic pops.
+fn modifier_count_lower_bound(current_count: u8, goal_count: u8) -> f64 {
+    if current_count <= goal_count {
+        return 0.0;
+    }
+    ((goal_count + 1)..=current_count)
+        .map(|count| (count as f64).ln())
+        .sum()
+}
+
 struct SearchRecord {
     state: ItemState,
+    /// `g`: the actual accumulated `-ln(probability)` cost from `target`.
     distance: f64,
-    /// Currency + the key of the neighboring state this record's `via` points
-    /// through. Direction-dependent: in the forward frontier this is the
-    /// predecessor we were relaxed FROM; in the backward frontier it's the
-    /// successor we were relaxed FROM on the way to `target`. See the two call
-    /// sites in `find_likely_path` for which is which.
+    /// Currency + the key of the state this one leads to (one step closer to
+    /// `target`), for path reconstruction. `None` only for `target` itself.
     via: Option<(Currency, StateKey)>,
+    /// Whether this state has been expanded at least once. Not a permanent
+    /// "closed" gate: `relax` clears it again if a cheaper `distance` is later
+    /// found, so a state can be re-expanded (required for correctness since
+    /// the heuristic isn't proven consistent).
     finalized: bool,
 }
 
+/// A* search frontier, searching backward from `target` via `backward()`
+/// toward `start`. Priority-queue order is `f = g + h`; `g` (the authoritative
+/// accumulated cost) lives in `SearchRecord::distance`.
 struct Frontier {
     records: HashMap<StateKey, SearchRecord>,
-    heap: BinaryHeap<HeapEntry>,
+    heap: BinaryHeap<MinHeapEntry>,
+    /// `start`'s modifier count - the heuristic's target for "how many more
+    /// modifiers still need shedding".
+    goal_count: u8,
 }
 
 impl Frontier {
-    fn new(root_key: StateKey, root_state: ItemState) -> Self {
+    fn new(root_key: StateKey, root_state: ItemState, goal_count: u8) -> Self {
         let mut records = HashMap::new();
         records.insert(
             root_key,
@@ -571,37 +568,30 @@ impl Frontier {
             },
         );
         let mut heap = BinaryHeap::new();
-        heap.push(HeapEntry {
-            distance: 0.0,
+        heap.push(MinHeapEntry {
+            priority: 0.0,
             key: root_key,
         });
-        Frontier { records, heap }
+        Frontier {
+            records,
+            heap,
+            goal_count,
+        }
     }
 
-    fn peek_distance(&self) -> Option<f64> {
-        self.heap.peek().map(|e| e.distance)
-    }
-
-    /// Pops the next not-yet-finalized state (skipping stale duplicate heap
-    /// entries left behind by earlier relaxations) and finalizes it.
+    /// Pops the next unfinalized state and finalizes it, returning its
+    /// authoritative (current-best) `g` - never the possibly-stale value the
+    /// popped heap entry was pushed with.
     fn pop_finalize(&mut self) -> Option<(StateKey, f64)> {
-        while let Some(HeapEntry { distance, key }) = self.heap.pop() {
+        while let Some(MinHeapEntry { key, .. }) = self.heap.pop() {
             let record = self.records.get_mut(&key).unwrap();
             if record.finalized {
                 continue;
             }
             record.finalized = true;
-            return Some((key, distance));
+            return Some((key, record.distance));
         }
         None
-    }
-
-    fn is_finalized(&self, key: &StateKey) -> bool {
-        self.records.get(key).is_some_and(|r| r.finalized)
-    }
-
-    fn distance_of(&self, key: &StateKey) -> Option<f64> {
-        self.records.get(key).map(|r| r.distance)
     }
 
     fn state_of(&self, key: &StateKey) -> &ItemState {
@@ -615,29 +605,26 @@ impl Frontier {
     /// Expands `key` via `edges` (computed by the caller from a borrow of
     /// `key`'s own state, scoped to end before this call so relaxation below
     /// can mutate `self.records` freely - no state clone needed) and relaxes
-    /// every resulting neighbor.
-    fn relax_all(
-        &mut self,
-        key: StateKey,
-        distance: f64,
-        edges: Vec<(Currency, ItemState, f64)>,
-    ) {
+    /// every resulting neighbor, reopening it if this improves its `g` even
+    /// when it was already finalized.
+    fn relax_all(&mut self, key: StateKey, distance: f64, edges: Vec<(Currency, ItemState, f64)>) {
         for (currency, neighbor_state, edge_probability) in edges {
             if edge_probability <= 0.0 {
                 continue;
             }
-            let neighbor_key = neighbor_state.key();
-            if self.is_finalized(&neighbor_key) {
-                continue;
-            }
 
             let candidate_distance = distance + -(edge_probability / 100.0).ln();
+            let neighbor_key = neighbor_state.key();
             let improves = self
                 .records
                 .get(&neighbor_key)
                 .is_none_or(|existing| candidate_distance < existing.distance);
 
             if improves {
+                let heuristic = modifier_count_lower_bound(
+                    neighbor_state.modifiers.len() as u8,
+                    self.goal_count,
+                );
                 self.records.insert(
                     neighbor_key,
                     SearchRecord {
@@ -647,8 +634,8 @@ impl Frontier {
                         finalized: false,
                     },
                 );
-                self.heap.push(HeapEntry {
-                    distance: candidate_distance,
+                self.heap.push(MinHeapEntry {
+                    priority: candidate_distance + heuristic,
                     key: neighbor_key,
                 });
             }
@@ -656,153 +643,250 @@ impl Frontier {
     }
 }
 
-/// Finds the currency sequence most likely to turn `start` into exactly `target`,
-/// across every currency in `SEARCHABLE_CURRENCIES`.
-///
-/// Bidirectional Dijkstra: one frontier expands forward from `start` via
-/// `forward()`, the other expands backward from `target` via `backward()`
-/// (`backward(X)` yields the reverse graph's out-edges from `X`). Both edge
-/// weights are `-ln(probability)`, so a probability-maximizing path is exactly
-/// a shortest `-ln` path - standard Dijkstra (and this meet-in-the-middle
-/// variant of it) handles the cycles `OrbOfAnnulment`/Chaos introduce without
-/// needing cycle detection.
-///
-/// Searching from both ends and stopping once the frontiers' lower bounds
-/// cross the best complete path found (the standard termination check for
-/// bidirectional Dijkstra) is what makes this tractable: with Annulment/Chaos
-/// in play, a single-direction search has to fully explore a combinatorial
-/// blow-up of "roll broad, prune" detours before ever reaching the other end,
-/// while two frontiers growing toward each other only need to cover roughly
-/// half that radius each.
-pub fn find_likely_path(
+/// Outcome of a path search. Distinguished explicitly so a time-boxed or
+/// budget-limited search can never be mistaken for a proven-optimal one.
+#[derive(Debug)]
+pub enum PathSearchResult {
+    /// No modifier-count budget was applied and the search completed - this
+    /// is the provably most-likely path, not an approximation.
+    Optimal {
+        probability: f64,
+        path: Vec<(Currency, ItemState)>,
+    },
+    /// A modifier-count budget was applied (see `find_bounded_path`): this is
+    /// the best path found *within that budget*. A better path may exist that
+    /// briefly carries more than `extra_modifier_budget` modifiers beyond
+    /// `max(start, target)`'s count - this result does not rule that out.
+    Bounded {
+        probability: f64,
+        path: Vec<(Currency, ItemState)>,
+        extra_modifier_budget: u8,
+    },
+    /// The search frontier was exhausted (every state reachable under the
+    /// active budget, if any, was visited) without ever reaching `start`. In
+    /// exact mode this proves `target` is unreachable from `start`; in
+    /// bounded mode it proves only that no path exists *within the budget*.
+    NoPathFound,
+    /// `MAX_EXPLORED_STATES` was hit before the search could resolve either
+    /// way - not a proof of anything, just that this search gave up.
+    SearchLimitReached,
+}
+
+/// Finds the currency sequence most likely to turn `start` into exactly
+/// `target`, across every currency in `SEARCHABLE_CURRENCIES`, with no bound
+/// on how many modifiers an intermediate state may carry (beyond the game's
+/// own 3-prefix/3-suffix cap). Provably optimal if it returns
+/// `PathSearchResult::Optimal` or `PathSearchResult::NoPathFound` - see
+/// `find_bounded_path` for a version that trades that guarantee for
+/// predictable runtime on targets where `OrbOfAnnulment`/Chaos make the exact
+/// search impractically slow.
+pub fn find_optimal_path(
     poe_data: &PoeData,
     start: &ItemState,
     target: &ItemState,
-) -> Option<(f64, Vec<(Currency, ItemState)>)> {
+) -> PathSearchResult {
+    search(poe_data, start, target, None)
+}
+
+/// Like `find_optimal_path`, but intermediate states are not allowed to carry
+/// more than `max(start, target)`'s modifier count plus `extra_modifier_budget`
+/// - e.g. `extra_modifier_budget: 1` allows "roll one extra modifier, then
+/// prune the wrong one away" but not "roll three extra and prune twice".
+///
+/// This exists because `OrbOfAnnulment` and Chaos can make the *exact* search
+/// explore a combinatorial number of modifier-count-increasing detours before
+/// it can be sure none of them beats the real answer (their individual edges
+/// are cheap and highly branching, even though the heuristic `find_optimal_path`
+/// uses already penalizes wandering upward - see `modifier_count_lower_bound`).
+/// Bounding the budget directly caps that branching at its source, trading the
+/// optimality guarantee for a search that finishes in predictable time
+/// regardless of how rich the base item's modifier pool is.
+pub fn find_bounded_path(
+    poe_data: &PoeData,
+    start: &ItemState,
+    target: &ItemState,
+    extra_modifier_budget: u8,
+) -> PathSearchResult {
+    search(poe_data, start, target, Some(extra_modifier_budget))
+}
+
+fn search(
+    poe_data: &PoeData,
+    start: &ItemState,
+    target: &ItemState,
+    extra_modifier_budget: Option<u8>,
+) -> PathSearchResult {
     let context = CraftingContext::default();
     let start_key = start.key();
     let target_key = target.key();
 
+    let finish = |probability: f64, path: Vec<(Currency, ItemState)>| match extra_modifier_budget {
+        None => PathSearchResult::Optimal { probability, path },
+        Some(extra_modifier_budget) => PathSearchResult::Bounded {
+            probability,
+            path,
+            extra_modifier_budget,
+        },
+    };
+
     if start_key == target_key {
-        return Some((1.0, Vec::new()));
+        return finish(1.0, Vec::new());
     }
 
-    let mut forward_frontier = Frontier::new(start_key, start.clone());
-    let mut backward_frontier = Frontier::new(target_key, target.clone());
+    let max_modifier_count = extra_modifier_budget
+        .map(|budget| start.modifiers.len().max(target.modifiers.len()) as u8 + budget);
 
-    let mut best: Option<(f64, StateKey)> = None;
+    let mut frontier = Frontier::new(target_key, target.clone(), start.modifiers.len() as u8);
     let mut explored: usize = 0;
 
-    loop {
-        let forward_top = forward_frontier.peek_distance();
-        let backward_top = backward_frontier.peek_distance();
-
-        if let Some((best_distance, _)) = best {
-            let lower_bound = match (forward_top, backward_top) {
-                (Some(f), Some(b)) => f + b,
-                _ => f64::INFINITY,
-            };
-            if lower_bound >= best_distance {
-                break;
-            }
-        }
-
-        // Expand whichever frontier has the more promising (smaller) next
-        // candidate, keeping the two searches growing in step.
-        let expand_forward = match (forward_top, backward_top) {
-            (Some(f), Some(b)) => f <= b,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
+    let best_distance = loop {
+        let Some((key, distance)) = frontier.pop_finalize() else {
+            return PathSearchResult::NoPathFound;
         };
+        if key == start_key {
+            break distance;
+        }
 
         explored += 1;
+        STATES_EXPLORED.fetch_add(1, AtomicOrdering::Relaxed);
+        HEAP_PEAK.fetch_max(frontier.heap.len(), AtomicOrdering::Relaxed);
+        RECORDS_PEAK.fetch_max(frontier.records.len(), AtomicOrdering::Relaxed);
         if explored > MAX_EXPLORED_STATES {
-            return None;
+            return PathSearchResult::SearchLimitReached;
         }
 
-        if expand_forward {
-            let Some((key, distance)) = forward_frontier.pop_finalize() else {
-                break;
-            };
-            if backward_frontier.is_finalized(&key) {
-                let candidate = distance + backward_frontier.distance_of(&key).unwrap();
-                if best.is_none_or(|(b, _)| candidate < b) {
-                    best = Some((candidate, key));
-                }
-            }
+        let edges = SEARCHABLE_CURRENCIES
+            .iter()
+            .flat_map(|&currency| {
+                currency
+                    .backward(poe_data, frontier.state_of(&key), &context)
+                    .into_iter()
+                    .filter(|(s, _)| {
+                        max_modifier_count.is_none_or(|cap| s.modifiers.len() as u8 <= cap)
+                    })
+                    .map(move |(s, p)| (currency, s, p))
+            })
+            .collect();
+        frontier.relax_all(key, distance, edges);
+    };
 
-            let edges = SEARCHABLE_CURRENCIES
-                .iter()
-                .flat_map(|&currency| {
-                    currency
-                        .forward(poe_data, forward_frontier.state_of(&key), &context)
-                        .into_iter()
-                        .map(move |s| {
-                            let probability = s.probability;
-                            (currency, s, probability)
-                        })
-                })
-                .collect();
-            forward_frontier.relax_all(key, distance, edges);
-        } else {
-            let Some((key, distance)) = backward_frontier.pop_finalize() else {
-                break;
-            };
-            if forward_frontier.is_finalized(&key) {
-                let candidate = distance + forward_frontier.distance_of(&key).unwrap();
-                if best.is_none_or(|(b, _)| candidate < b) {
-                    best = Some((candidate, key));
-                }
-            }
-
-            let edges = SEARCHABLE_CURRENCIES
-                .iter()
-                .flat_map(|&currency| {
-                    currency
-                        .backward(poe_data, backward_frontier.state_of(&key), &context)
-                        .into_iter()
-                        .map(move |(s, p)| (currency, s, p))
-                })
-                .collect();
-            backward_frontier.relax_all(key, distance, edges);
-        }
-    }
-
-    let (best_distance, meeting_key) = best?;
     let probability = (-best_distance).exp();
 
-    // Forward half: start -> meeting. `via` points toward start, so walking
-    // from `meeting` collects steps in reverse chronological order.
     let mut path = Vec::new();
-    let mut current = meeting_key;
-    while current != start_key {
-        let (currency, predecessor_key) = forward_frontier
-            .via_of(&current)
-            .expect("reachable forward state must have a `via`");
-        path.push((currency, forward_frontier.state_of(&current).clone()));
-        current = predecessor_key;
-    }
-    path.reverse();
-
-    // Backward half: meeting -> target. `via` already points toward target, so
-    // this comes out in chronological order directly.
-    let mut current = meeting_key;
+    let mut current = start_key;
     while current != target_key {
-        let (currency, next_key) = backward_frontier
+        let (currency, next_key) = frontier
             .via_of(&current)
-            .expect("reachable backward state must have a `via`");
-        path.push((currency, backward_frontier.state_of(&next_key).clone()));
+            .expect("reachable state must have a `via`");
+        path.push((currency, frontier.state_of(&next_key).clone()));
         current = next_key;
     }
 
-    Some((probability, path))
+    finish(probability, path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::importer::load_poe_data_cached;
+
+    const ALL_NON_VAAL_CURRENCIES: [Currency; 13] = [
+        Currency::OrbOfTransmutation,
+        Currency::GreaterOrbOfTransmutation,
+        Currency::PerfectOrbOfTransmutation,
+        Currency::OrbOfAugmentation,
+        Currency::GreaterOrbOfAugmentation,
+        Currency::PerfectOrbOfAugmentation,
+        Currency::ExaltedOrb,
+        Currency::GreaterExaltedOrb,
+        Currency::PerfectExaltedOrb,
+        Currency::ChaosOrb,
+        Currency::GreaterChaosOrb,
+        Currency::PerfectChaosOrb,
+        Currency::OrbOfAnnulment,
+    ];
+
+    /// For every currency, every `backward()` edge must correspond to a real
+    /// `forward()` transition with a matching probability - this is the
+    /// property Phase 1's rewrite (direct probability math instead of
+    /// candidate-then-reverify-via-`forward`) must preserve exactly. Checked
+    /// across a spread of 0-4 modifier states so prefix/suffix caps, family
+    /// exclusion, item-level floors, and tier fallback all get exercised, and
+    /// states are deliberately reached through different modifier orders to
+    /// confirm `StateKey` canonicalization is doing its job.
+    #[test]
+    fn backward_edges_match_forward_probabilities() {
+        let poe_data = load_poe_data_cached("poec_data.json").expect("load poe data");
+        let vile_robe = poe_data
+            .base_items
+            .iter()
+            .find(|mbi| mbi.name == "Vile Robe")
+            .unwrap();
+        let context = CraftingContext::default();
+
+        let empty = ItemState {
+            item_level: 82,
+            base_item_id: vile_robe.id,
+            modifiers: vec![],
+            sockets: vec![],
+            probability: 100.0,
+        };
+
+        // A handful of states per modifier count (0-4), built by repeatedly
+        // Exalting and keeping a small, diverse sample at each depth - enough
+        // to exercise every code path above without being exhaustive.
+        let mut states = vec![empty];
+        for _ in 0..4 {
+            let mut next_depth: Vec<ItemState> = states
+                .iter()
+                .rev()
+                .take(3)
+                .flat_map(|s| Currency::ExaltedOrb.forward(&poe_data, s, &context))
+                .collect();
+            next_depth.truncate(6);
+            states.extend(next_depth);
+        }
+        assert!(
+            states.iter().any(|s| s.modifiers.len() >= 3),
+            "sample should include some richer states, not just shallow ones"
+        );
+
+        let mut checked = 0;
+        for target in &states {
+            for currency in ALL_NON_VAAL_CURRENCIES {
+                for (predecessor, edge_probability) in currency.backward(&poe_data, target, &context)
+                {
+                    // `forward()` can legitimately list more than one entry
+                    // for the same resulting key (e.g. Chaos removing mod A
+                    // then re-adding it vs. removing mod B then re-adding it
+                    // can both reproduce `target`) - the real probability of
+                    // landing on `target` is their sum, not just one of them.
+                    let forward_states = currency.forward(&poe_data, &predecessor, &context);
+                    let total_forward_probability: f64 = forward_states
+                        .iter()
+                        .filter(|s| s.key() == target.key())
+                        .map(|s| s.probability)
+                        .sum();
+                    assert!(
+                        forward_states.iter().any(|s| s.key() == target.key()),
+                        "{currency:?}: backward produced a predecessor with no matching \
+                         forward transition back to the {}-mod target",
+                        target.modifiers.len()
+                    );
+
+                    assert!(
+                        (total_forward_probability - edge_probability).abs() < 1e-9,
+                        "{currency:?}: backward said {edge_probability}%, forward says {}%\n  target={target:?}\n  predecessor={predecessor:?}",
+                        total_forward_probability
+                    );
+                    checked += 1;
+                }
+            }
+        }
+
+        assert!(checked > 100, "expected substantial coverage, only checked {checked} edges");
+        println!("Checked {checked} backward/forward edge pairs for consistency");
+    }
 
     #[test]
     fn two_step_path_matches_product_of_forward_probabilities() {
@@ -839,8 +923,17 @@ mod tests {
 
         let expected = (p1 / 100.0) * (p2 / 100.0);
 
-        let (found_probability, path) =
-            find_likely_path(&poe_data, &start, &after_augment).expect("path should be found");
+        // Budget 0 (no modifier-count wandering allowed beyond max(start,
+        // target)'s count) keeps this fast while still covering the direct
+        // 2-step path, since it never exceeds 2 modifiers.
+        let PathSearchResult::Bounded {
+            probability: found_probability,
+            path,
+            ..
+        } = find_bounded_path(&poe_data, &start, &after_augment, 0)
+        else {
+            panic!("expected a bounded result");
+        };
 
         assert_eq!(path.len(), 2);
         assert!(
@@ -903,5 +996,63 @@ mod tests {
             FORWARD_CALLS.load(AtomicOrdering::Relaxed),
             CANDIDATES_GENERATED.load(AtomicOrdering::Relaxed),
         );
+    }
+
+    #[test]
+    #[ignore = "manual benchmark, run with `cargo test --release -- --ignored --nocapture`"]
+    fn benchmark_bounded_search_budgets() {
+        let poe_data = load_poe_data_cached("poec_data.json").expect("load poe data");
+        let vile_robe = poe_data
+            .base_items
+            .iter()
+            .find(|mbi| mbi.name == "Vile Robe")
+            .unwrap();
+        let context = CraftingContext::default();
+
+        let start = ItemState {
+            item_level: 82,
+            base_item_id: vile_robe.id,
+            modifiers: vec![],
+            sockets: vec![],
+            probability: 100.0,
+        };
+        let after_transmute = Currency::OrbOfTransmutation
+            .forward(&poe_data, &start, &context)
+            .into_iter()
+            .next()
+            .unwrap();
+        let target = Currency::OrbOfAugmentation
+            .forward(&poe_data, &after_transmute, &context)
+            .into_iter()
+            .next()
+            .unwrap();
+
+        for budget in [0u8, 1, 2] {
+            reset_perf_counters();
+            let began = std::time::Instant::now();
+            let result = find_bounded_path(&poe_data, &start, &target, budget);
+            let elapsed = began.elapsed();
+
+            let (outcome, probability, currencies) = match &result {
+                PathSearchResult::Bounded {
+                    probability, path, ..
+                } => (
+                    "Bounded",
+                    Some(*probability),
+                    Some(path.iter().map(|(c, _)| format!("{c:?}")).collect::<Vec<_>>()),
+                ),
+                PathSearchResult::NoPathFound => ("NoPathFound", None, None),
+                PathSearchResult::SearchLimitReached => ("SearchLimitReached", None, None),
+                PathSearchResult::Optimal { .. } => unreachable!("find_bounded_path never returns Optimal"),
+            };
+
+            println!(
+                "[benchmark] budget=+{budget}: {:.1}ms, states_explored={}, heap_peak={}, records_peak={}, outcome={outcome}, probability={probability:?}, currencies={currencies:?}",
+                elapsed.as_secs_f64() * 1000.0,
+                STATES_EXPLORED.load(AtomicOrdering::Relaxed),
+                HEAP_PEAK.load(AtomicOrdering::Relaxed),
+                RECORDS_PEAK.load(AtomicOrdering::Relaxed),
+            );
+        }
     }
 }

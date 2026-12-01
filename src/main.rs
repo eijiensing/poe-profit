@@ -1,5 +1,8 @@
 use crate::{
-    crafting_engine::{CraftedItem, CraftingContext, Currency, ItemState, RolledModifier, find_likely_path},
+    crafting_engine::{
+        CraftedItem, CraftingContext, Currency, ItemState, PathSearchResult, RolledModifier,
+        find_optimal_path,
+    },
     importer::{Affix, load_poe_data_cached},
 };
 
@@ -69,13 +72,15 @@ fn main() {
 
     println!("\nSearching for the most likely path to: {target:?}");
 
-    match find_likely_path(&poe_data, &start, &target) {
-        Some((probability, path)) => {
-            println!("Found path with {:.4}% probability:", probability * 100.0);
+    match find_optimal_path(&poe_data, &start, &target) {
+        PathSearchResult::Optimal { probability, path } => {
+            println!("Found optimal path with {:.4}% probability:", probability * 100.0);
             for (currency, state) in path {
                 println!("  {currency:?} -> {state:?}");
             }
         }
-        None => println!("No path found."),
+        PathSearchResult::Bounded { .. } => unreachable!("find_optimal_path never bounds"),
+        PathSearchResult::NoPathFound => println!("No path found - target is unreachable."),
+        PathSearchResult::SearchLimitReached => println!("Search limit reached before resolving."),
     }
 }
