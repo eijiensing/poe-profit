@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs::File, path::Path};
+use std::{collections::HashMap, fs::File, path::Path};
 
 #[derive(PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum ModifierFamily {
@@ -515,11 +515,11 @@ pub enum ModifierType {
     Essence,
     Unknown,
 }
-#[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct ModifierId(pub u16);
 #[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct BaseId(pub u16);
-#[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct BaseItemId(pub u16);
 #[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct SocketableId(pub u16);
@@ -552,6 +552,18 @@ pub struct BaseItem {
     pub is_craftable: bool,  // Legacy PoE1 flag.
     pub has_items: bool,     // idk
     pub is_notable: bool,    // maybe legacy?
+
+    /// `ModifierId` -> index into `modifier_definitions`, rebuilt after load
+    /// (see `PoeData::build_indices`) instead of scanning the whole vec with
+    /// `.find()` on every lookup.
+    #[serde(skip)]
+    modifier_index: HashMap<ModifierId, usize>,
+}
+
+impl BaseItem {
+    pub fn modifier(&self, id: ModifierId) -> &ModifierDefinition {
+        &self.modifier_definitions[self.modifier_index[&id]]
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -653,22 +665,56 @@ pub struct Socketable {
 #[derive(Serialize, Deserialize)]
 pub struct PoeData {
     pub base_items: Vec<BaseItem>,
+
+    /// `BaseItemId` -> index into `base_items`, rebuilt after load (see
+    /// `build_indices`) instead of scanning the whole vec with `.find()` on
+    /// every lookup.
+    #[serde(skip)]
+    base_item_index: HashMap<BaseItemId, usize>,
+}
+
+impl PoeData {
+    pub fn base_item(&self, id: BaseItemId) -> &BaseItem {
+        &self.base_items[self.base_item_index[&id]]
+    }
+
+    /// `#[serde(skip)]` fields come back empty from both the JSON import and
+    /// the postcard cache, so this always needs to run once after loading -
+    /// cheap (linear in the number of base items/modifiers) compared to the
+    /// `O(n)` linear-scan lookups it replaces.
+    fn build_indices(&mut self) {
+        for base_item in &mut self.base_items {
+            base_item.modifier_index = base_item
+                .modifier_definitions
+                .iter()
+                .enumerate()
+                .map(|(index, md)| (md.id, index))
+                .collect();
+        }
+
+        self.base_item_index = self
+            .base_items
+            .iter()
+            .enumerate()
+            .map(|(index, bi)| (bi.id, index))
+            .collect();
+    }
 }
 
 pub fn load_poe_data_cached(path: &str) -> Result<PoeData, Box<dyn std::error::Error>> {
     let bin_path = Path::new(path).with_extension("bin");
 
-    if bin_path.exists() {
+    let mut data = if bin_path.exists() {
         let bytes = std::fs::read(&bin_path)?;
-        let data = postcard::from_bytes(&bytes)?;
-        return Ok(data);
-    }
+        postcard::from_bytes(&bytes)?
+    } else {
+        let data = load_poe_data(path)?;
+        let bytes = postcard::to_allocvec(&data)?;
+        std::fs::write(&bin_path, bytes)?;
+        data
+    };
 
-    let data = load_poe_data(path)?;
-
-    let bytes = postcard::to_allocvec(&data)?;
-    std::fs::write(&bin_path, bytes)?;
-
+    data.build_indices();
     Ok(data)
 }
 
@@ -739,12 +785,16 @@ fn load_poe_data(path: &str) -> Result<PoeData, Box<dyn std::error::Error>> {
                     can_use_catalyst: base_group["is_catalyst"] == "1",
                     has_items: base_group["has_items"] == "1",
                     max_sockets: parse_u16(&base_group["max_sockets"]).unwrap_or(0),
+                    modifier_index: HashMap::new(),
                 });
             }
         }
     }
 
-    Ok(PoeData { base_items })
+    Ok(PoeData {
+        base_items,
+        base_item_index: HashMap::new(),
+    })
 }
 
 // --- Internal Helper Functions ---

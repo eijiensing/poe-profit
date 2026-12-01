@@ -1,7 +1,5 @@
 use crate::{
-    crafting_engine::{
-        CraftedItem, CraftingStep, Currency, ItemState, RolledModifier, possible_next_states,
-    },
+    crafting_engine::{CraftedItem, CraftingContext, Currency, ItemState, RolledModifier, find_likely_path},
     importer::{Affix, load_poe_data_cached},
 };
 
@@ -36,22 +34,18 @@ fn main() {
 
     cli::print_item(&poe_data, &my_vile_robe);
 
-    let next_states = possible_next_states(
-        &poe_data,
-        &ItemState {
-            item_level: 82,
-            base_item_id: vile_robe.id,
-            modifiers: vec![],
-            sockets: vec![],
-            probability: 100f64,
-        },
-        CraftingStep {
-            currency: Currency::PerfectOrbOfTransmutation,
-            omens: vec![],
-        },
-    );
+    let start = ItemState {
+        item_level: 82,
+        base_item_id: vile_robe.id,
+        modifiers: vec![],
+        sockets: vec![],
+        probability: 100f64,
+    };
 
-    for ns in next_states {
+    let next_states =
+        Currency::OrbOfTransmutation.forward(&poe_data, &start, &CraftingContext::default());
+
+    for ns in &next_states {
         println!(
             "{:.2}% | Tier {} | {}",
             ns.probability,
@@ -64,5 +58,24 @@ fn main() {
                 .name
                 .clone(),
         )
+    }
+
+    // Pick one reachable single-modifier state as the target for the backward
+    // search demo, so the target's tier is guaranteed consistent with the data.
+    let target = next_states
+        .into_iter()
+        .find(|ns| ns.modifiers.first().unwrap().modifier_id == spirit_prefix.id)
+        .expect("Transmutation should be able to roll the Spirit prefix on this base");
+
+    println!("\nSearching for the most likely path to: {target:?}");
+
+    match find_likely_path(&poe_data, &start, &target) {
+        Some((probability, path)) => {
+            println!("Found path with {:.4}% probability:", probability * 100.0);
+            for (currency, state) in path {
+                println!("  {currency:?} -> {state:?}");
+            }
+        }
+        None => println!("No path found."),
     }
 }
