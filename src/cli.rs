@@ -2,10 +2,14 @@ use std::collections::HashSet;
 use std::fmt;
 
 use inquire::validator::Validation;
-use inquire::{Confirm, CustomType, InquireError, Select};
+use inquire::{Confirm, CustomType, InquireError, MultiSelect, Select};
 
 use crate::{
-    crafting_engine::{CraftedItem, Currency, ItemState, PathSearchResult, StateModifier, find_optimal_path},
+    crafting_engine::{
+        CraftedItem, CraftingGoal, Currency, ItemState, LoopAction, LoopSearchResult,
+        ModifierRequirement, Omen, PathSearchResult, StateModifier, find_loop_cost,
+        find_optimal_path,
+    },
     importer::{Affix, BaseItem, ModifierDefinition, ModifierTier, ModifierType, PoeData, RollableValue},
 };
 
@@ -27,7 +31,34 @@ pub fn run(poe_data: &PoeData) {
     }
 }
 
+enum PlanMode {
+    ExactTarget,
+    LoopCost,
+}
+
+impl fmt::Display for PlanMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlanMode::ExactTarget => write!(f, "Find a path to an exact item"),
+            PlanMode::LoopCost => write!(f, "Find the expected cost of a crafting loop"),
+        }
+    }
+}
+
 fn plan_one(poe_data: &PoeData) -> Result<bool, InquireError> {
+    let mode = Select::new(
+        "What do you want to do?",
+        vec![PlanMode::ExactTarget, PlanMode::LoopCost],
+    )
+    .prompt()?;
+
+    match mode {
+        PlanMode::ExactTarget => plan_exact_target(poe_data),
+        PlanMode::LoopCost => plan_loop_cost(poe_data),
+    }
+}
+
+fn plan_exact_target(poe_data: &PoeData) -> Result<bool, InquireError> {
     let base_item = select_base_item(poe_data)?;
     let item_level = prompt_item_level()?;
 
@@ -58,6 +89,183 @@ fn plan_one(poe_data: &PoeData) -> Result<bool, InquireError> {
     Confirm::new("\nPlan another item?")
         .with_default(true)
         .prompt()
+}
+
+/// Every currency `find_loop_cost` can be asked to loop with - mirrors
+/// `crafting_engine`'s own (private) `SEARCHABLE_CURRENCIES`, minus
+/// `VaalOrb` (not yet implemented - `forward`/`backward` both `todo!()`).
+const LOOP_CURRENCIES: [Currency; 13] = [
+    Currency::OrbOfTransmutation,
+    Currency::GreaterOrbOfTransmutation,
+    Currency::PerfectOrbOfTransmutation,
+    Currency::OrbOfAugmentation,
+    Currency::GreaterOrbOfAugmentation,
+    Currency::PerfectOrbOfAugmentation,
+    Currency::ExaltedOrb,
+    Currency::GreaterExaltedOrb,
+    Currency::PerfectExaltedOrb,
+    Currency::ChaosOrb,
+    Currency::GreaterChaosOrb,
+    Currency::PerfectChaosOrb,
+    Currency::OrbOfAnnulment,
+];
+
+struct CurrencyChoice(Currency);
+
+impl fmt::Display for CurrencyChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", currency_name(self.0))
+    }
+}
+
+/// Runs the "expected cost of a crafting loop" flow: build a starting item
+/// (unconstrained other slots are implicit - the goal below is a predicate,
+/// not an exact item), build the goal predicate, pick which currencies (and
+/// optionally Omen of Whittling) the loop is allowed to use, then print the
+/// cost-minimizing policy's expected applications per action.
+fn plan_loop_cost(poe_data: &PoeData) -> Result<bool, InquireError> {
+    let base_item = select_base_item(poe_data)?;
+    let item_level = prompt_item_level()?;
+
+    println!("\nBuild your STARTING item:");
+    let start = build_item_state(poe_data, base_item, item_level)?;
+    println!("\nStarting item:");
+    print_item_state(poe_data, &start);
+
+    println!(
+        "\nBuild your GOAL (modifiers the item must end up with, at this tier or better - \
+         other slots are left free):"
+    );
+    let goal = build_crafting_goal(base_item, item_level)?;
+    print_crafting_goal(base_item, &goal);
+
+    let currency_choices: Vec<CurrencyChoice> =
+        LOOP_CURRENCIES.iter().map(|&c| CurrencyChoice(c)).collect();
+    let selected = MultiSelect::new(
+        "Select the currencies this loop is allowed to use (space to toggle, enter to confirm):",
+        currency_choices,
+    )
+    .prompt()?;
+
+    if selected.is_empty() {
+        println!("\nNo currencies selected - nothing to search.");
+        return Confirm::new("\nPlan another item?").with_default(true).prompt();
+    }
+
+    let mut actions: Vec<LoopAction> = Vec::new();
+    for CurrencyChoice(currency) in selected {
+        let omen = if matches!(currency, Currency::OrbOfAnnulment) {
+            Confirm::new("Use Omen of Whittling with Orb of Annulment?")
+                .with_default(false)
+                .prompt()?
+                .then_some(Omen::Whittling)
+        } else {
+            None
+        };
+        actions.push(LoopAction { currency, omen });
+    }
+
+    println!("\nSolving for expected cost...");
+    match find_loop_cost(poe_data, &start, &goal, &actions) {
+        LoopSearchResult::Converged {
+            expected_action_counts,
+        } => {
+            println!("\nExpected applications under the cost-minimizing policy:");
+            for (action, count) in actions.iter().zip(&expected_action_counts) {
+                let omen_suffix = match action.omen {
+                    Some(Omen::Whittling) => " + Omen of Whittling",
+                    None => "",
+                };
+                println!(" - {}{omen_suffix}: {count:.3}", currency_name(action.currency));
+            }
+            let total: f64 = expected_action_counts.iter().sum();
+            println!(" - Total applications: {total:.3}");
+        }
+        LoopSearchResult::GoalUnreachable => {
+            println!(
+                "\nNo policy over these actions can reach the goal with certainty - either no \
+                 reachable state satisfies it, or every action risks a dead end these \
+                 currencies can never recover from (e.g. Exalt alone can fill every slot with \
+                 the wrong modifiers with no way to remove one)."
+            );
+        }
+        LoopSearchResult::SearchLimitReached => {
+            println!("\nSearch limit reached before the loop cost could be resolved.")
+        }
+    }
+
+    Confirm::new("\nPlan another item?")
+        .with_default(true)
+        .prompt()
+}
+
+/// Interactively builds a `CraftingGoal`: repeatedly pick a modifier family
+/// and the worst tier still acceptable for it ("this tier or better"),
+/// leaving every other modifier slot unconstrained. Unlike
+/// `build_item_state`, this never tracks affix-cap/family-exclusion state
+/// across picks - a goal is a predicate over a finished item, not a
+/// slot-by-slot build, so requiring two mutually-exclusive modifiers is
+/// allowed here and simply surfaces as `LoopSearchResult::GoalUnreachable`
+/// later.
+fn build_crafting_goal(base_item: &BaseItem, item_level: u8) -> Result<CraftingGoal, InquireError> {
+    let mut requirements: Vec<ModifierRequirement> = Vec::new();
+
+    loop {
+        let eligible: Vec<&ModifierDefinition> =
+            eligible_modifiers_for_ui(base_item, item_level, &[])
+                .into_iter()
+                .filter(|md| !requirements.iter().any(|r| r.modifier_id == md.id))
+                .collect();
+
+        if eligible.is_empty() {
+            println!("(No further modifiers available to require.)");
+            break;
+        }
+
+        let mut options: Vec<ModifierChoice> = eligible.into_iter().map(ModifierChoice::Add).collect();
+        options.push(ModifierChoice::Done);
+
+        let choice = Select::new("Require a modifier (family):", options).prompt()?;
+        let modifier_definition = match choice {
+            ModifierChoice::Done => break,
+            ModifierChoice::Add(md) => md,
+        };
+
+        let mut tiers: Vec<&ModifierTier> = modifier_definition
+            .tiers
+            .iter()
+            .filter(|t| t.item_level <= item_level)
+            .collect();
+        tiers.sort_by_key(|t| t.tier);
+
+        let mut tier_choices: Vec<TierChoice> = tiers.into_iter().map(TierChoice::Pick).collect();
+        tier_choices.push(TierChoice::Back);
+
+        let tier_choice = Select::new("Accept this tier or better:", tier_choices).prompt()?;
+        let tier = match tier_choice {
+            TierChoice::Back => continue,
+            TierChoice::Pick(tier) => tier,
+        };
+
+        requirements.push(ModifierRequirement {
+            modifier_id: modifier_definition.id,
+            max_tier: tier.tier,
+        });
+    }
+
+    Ok(CraftingGoal { requirements })
+}
+
+fn print_crafting_goal(base_item: &BaseItem, goal: &CraftingGoal) {
+    println!("\nGoal - item must have all of:");
+    if goal.requirements.is_empty() {
+        println!("  (no requirements)");
+        return;
+    }
+    for req in &goal.requirements {
+        let md = base_item.modifier(req.modifier_id);
+        println!("  - {} (tier {} or better)", md.name, req.max_tier);
+    }
 }
 
 fn select_base_item(poe_data: &PoeData) -> Result<&BaseItem, InquireError> {
