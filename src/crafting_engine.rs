@@ -32,6 +32,31 @@ pub struct CraftedItem {
     pub modifiers: Vec<RolledModifier>,
 }
 
+/// An item's rarity - gates which currencies apply (e.g. `OrbOfTransmutation`
+/// only works on `Normal`, `ExaltedOrb` only on `Rare`) and, together with
+/// `rarity_affix_cap`, how many prefixes/suffixes it may carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rarity {
+    Normal,
+    Magic,
+    Rare,
+}
+
+/// The prefix/suffix cap `rarity` imposes on `base_item`. `Normal` items
+/// carry no explicit modifiers, `Magic` items are capped at one of each, and
+/// `Rare` items split the base item's own `max_affix` evenly between the two
+/// (e.g. 6 -> 3/3 for most equipment, 4 -> 2/2 for jewels).
+pub fn rarity_affix_cap(base_item: &BaseItem, rarity: Rarity) -> (u8, u8) {
+    match rarity {
+        Rarity::Normal => (0, 0),
+        Rarity::Magic => (1, 1),
+        Rarity::Rare => {
+            let half = (base_item.max_affix / 2) as u8;
+            (half, half)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Currency {
     OrbOfTransmutation,
@@ -40,6 +65,7 @@ pub enum Currency {
     OrbOfAugmentation,
     GreaterOrbOfAugmentation,
     PerfectOrbOfAugmentation,
+    RegalOrb,
     ExaltedOrb,
     GreaterExaltedOrb,
     PerfectExaltedOrb,
@@ -59,6 +85,7 @@ impl Currency {
             Currency::OrbOfAugmentation => 0,
             Currency::GreaterOrbOfAugmentation => 44,
             Currency::PerfectOrbOfAugmentation => 70,
+            Currency::RegalOrb => 0,
             Currency::ExaltedOrb => 0,
             Currency::GreaterExaltedOrb => 35,
             Currency::PerfectExaltedOrb => 50,
@@ -80,20 +107,75 @@ impl Currency {
         match self {
             Currency::OrbOfTransmutation
             | Currency::GreaterOrbOfTransmutation
-            | Currency::PerfectOrbOfTransmutation
-            | Currency::OrbOfAugmentation
-            | Currency::GreaterOrbOfAugmentation
-            | Currency::PerfectOrbOfAugmentation
-            | Currency::ExaltedOrb
-            | Currency::GreaterExaltedOrb
-            | Currency::PerfectExaltedOrb => {
+            | Currency::PerfectOrbOfTransmutation => {
+                if item.rarity != Rarity::Normal {
+                    return Vec::new();
+                }
                 let base_item = poe_data.base_item(item.base_item_id);
-
-                add_modifier_states(base_item, item, self.minimum_modifier_level())
+                let (prefix_cap, suffix_cap) = rarity_affix_cap(base_item, Rarity::Magic);
+                add_modifier_states(
+                    base_item,
+                    item,
+                    self.minimum_modifier_level(),
+                    Rarity::Magic,
+                    prefix_cap,
+                    suffix_cap,
+                )
+            }
+            Currency::OrbOfAugmentation
+            | Currency::GreaterOrbOfAugmentation
+            | Currency::PerfectOrbOfAugmentation => {
+                if item.rarity != Rarity::Magic {
+                    return Vec::new();
+                }
+                let base_item = poe_data.base_item(item.base_item_id);
+                let (prefix_cap, suffix_cap) = rarity_affix_cap(base_item, Rarity::Magic);
+                add_modifier_states(
+                    base_item,
+                    item,
+                    self.minimum_modifier_level(),
+                    Rarity::Magic,
+                    prefix_cap,
+                    suffix_cap,
+                )
+            }
+            Currency::RegalOrb => {
+                if item.rarity != Rarity::Magic {
+                    return Vec::new();
+                }
+                let base_item = poe_data.base_item(item.base_item_id);
+                let (prefix_cap, suffix_cap) = rarity_affix_cap(base_item, Rarity::Rare);
+                add_modifier_states(
+                    base_item,
+                    item,
+                    self.minimum_modifier_level(),
+                    Rarity::Rare,
+                    prefix_cap,
+                    suffix_cap,
+                )
+            }
+            Currency::ExaltedOrb | Currency::GreaterExaltedOrb | Currency::PerfectExaltedOrb => {
+                if item.rarity != Rarity::Rare {
+                    return Vec::new();
+                }
+                let base_item = poe_data.base_item(item.base_item_id);
+                let (prefix_cap, suffix_cap) = rarity_affix_cap(base_item, Rarity::Rare);
+                add_modifier_states(
+                    base_item,
+                    item,
+                    self.minimum_modifier_level(),
+                    Rarity::Rare,
+                    prefix_cap,
+                    suffix_cap,
+                )
             }
             Currency::ChaosOrb | Currency::GreaterChaosOrb | Currency::PerfectChaosOrb => {
+                if item.rarity != Rarity::Rare {
+                    return Vec::new();
+                }
                 let base_item = poe_data.base_item(item.base_item_id);
                 let minimum_modifier_level = self.minimum_modifier_level();
+                let (prefix_cap, suffix_cap) = rarity_affix_cap(base_item, Rarity::Rare);
 
                 let mut possible_next_states = Vec::new();
                 for removed_state in remove_modifier_states(item) {
@@ -101,9 +183,14 @@ impl Currency {
                     // probabilities from add_modifier_states are conditional percentages.
                     let removal_probability = removed_state.probability / 100.0;
 
-                    for mut next_state in
-                        add_modifier_states(base_item, &removed_state, minimum_modifier_level)
-                    {
+                    for mut next_state in add_modifier_states(
+                        base_item,
+                        &removed_state,
+                        minimum_modifier_level,
+                        Rarity::Rare,
+                        prefix_cap,
+                        suffix_cap,
+                    ) {
                         next_state.probability *= removal_probability;
                         possible_next_states.push(next_state);
                     }
@@ -112,6 +199,9 @@ impl Currency {
                 possible_next_states
             }
             Currency::OrbOfAnnulment => {
+                if !matches!(item.rarity, Rarity::Magic | Rarity::Rare) {
+                    return Vec::new();
+                }
                 let base_item = poe_data.base_item(item.base_item_id);
                 remove_modifier_states_for_annulment(base_item, item, context.maybe_omen)
             }
@@ -133,35 +223,113 @@ impl Currency {
         let edges = match self {
             Currency::OrbOfTransmutation
             | Currency::GreaterOrbOfTransmutation
-            | Currency::PerfectOrbOfTransmutation
-            | Currency::OrbOfAugmentation
-            | Currency::GreaterOrbOfAugmentation
-            | Currency::PerfectOrbOfAugmentation
-            | Currency::ExaltedOrb
-            | Currency::GreaterExaltedOrb
-            | Currency::PerfectExaltedOrb => {
+            | Currency::PerfectOrbOfTransmutation => {
+                if target.rarity != Rarity::Magic {
+                    return Vec::new();
+                }
                 let minimum_modifier_level = self.minimum_modifier_level();
+                let (prefix_cap, suffix_cap) = rarity_affix_cap(base_item, Rarity::Magic);
                 target
                     .modifiers
                     .iter()
                     .enumerate()
                     .filter_map(|(index, &added)| {
-                        let predecessor = without_modifier_at(target, index);
+                        let predecessor = without_modifier_at(target, index, Rarity::Normal);
                         let probability = addition_probability(
                             base_item,
                             &predecessor,
                             minimum_modifier_level,
                             added,
+                            prefix_cap,
+                            suffix_cap,
+                        )?;
+                        Some((predecessor, probability))
+                    })
+                    .collect()
+            }
+            Currency::OrbOfAugmentation
+            | Currency::GreaterOrbOfAugmentation
+            | Currency::PerfectOrbOfAugmentation => {
+                if target.rarity != Rarity::Magic {
+                    return Vec::new();
+                }
+                let minimum_modifier_level = self.minimum_modifier_level();
+                let (prefix_cap, suffix_cap) = rarity_affix_cap(base_item, Rarity::Magic);
+                target
+                    .modifiers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &added)| {
+                        let predecessor = without_modifier_at(target, index, Rarity::Magic);
+                        let probability = addition_probability(
+                            base_item,
+                            &predecessor,
+                            minimum_modifier_level,
+                            added,
+                            prefix_cap,
+                            suffix_cap,
+                        )?;
+                        Some((predecessor, probability))
+                    })
+                    .collect()
+            }
+            Currency::RegalOrb => {
+                if target.rarity != Rarity::Rare {
+                    return Vec::new();
+                }
+                let minimum_modifier_level = self.minimum_modifier_level();
+                let (prefix_cap, suffix_cap) = rarity_affix_cap(base_item, Rarity::Rare);
+                target
+                    .modifiers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &added)| {
+                        let predecessor = without_modifier_at(target, index, Rarity::Magic);
+                        let probability = addition_probability(
+                            base_item,
+                            &predecessor,
+                            minimum_modifier_level,
+                            added,
+                            prefix_cap,
+                            suffix_cap,
+                        )?;
+                        Some((predecessor, probability))
+                    })
+                    .collect()
+            }
+            Currency::ExaltedOrb | Currency::GreaterExaltedOrb | Currency::PerfectExaltedOrb => {
+                if target.rarity != Rarity::Rare {
+                    return Vec::new();
+                }
+                let minimum_modifier_level = self.minimum_modifier_level();
+                let (prefix_cap, suffix_cap) = rarity_affix_cap(base_item, Rarity::Rare);
+                target
+                    .modifiers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &added)| {
+                        let predecessor = without_modifier_at(target, index, Rarity::Rare);
+                        let probability = addition_probability(
+                            base_item,
+                            &predecessor,
+                            minimum_modifier_level,
+                            added,
+                            prefix_cap,
+                            suffix_cap,
                         )?;
                         Some((predecessor, probability))
                     })
                     .collect()
             }
             Currency::OrbOfAnnulment => {
-                eligible_modifier_tiers(base_item, target, 0)
+                if !matches!(target.rarity, Rarity::Magic | Rarity::Rare) {
+                    return Vec::new();
+                }
+                let (prefix_cap, suffix_cap) = rarity_affix_cap(base_item, target.rarity);
+                eligible_modifier_tiers(base_item, target, 0, prefix_cap, suffix_cap)
                     .into_iter()
                     .filter_map(|(_, sm)| {
-                        let predecessor = with_modifier(target, sm);
+                        let predecessor = with_modifier(target, sm, target.rarity);
                         let probability = annulment_removal_probability(
                             base_item,
                             &predecessor,
@@ -173,18 +341,29 @@ impl Currency {
                     .collect()
             }
             Currency::ChaosOrb | Currency::GreaterChaosOrb | Currency::PerfectChaosOrb => {
+                if target.rarity != Rarity::Rare {
+                    return Vec::new();
+                }
                 let minimum_modifier_level = self.minimum_modifier_level();
+                let (prefix_cap, suffix_cap) = rarity_affix_cap(base_item, Rarity::Rare);
                 let mut edges = Vec::new();
                 for (index, &added) in target.modifiers.iter().enumerate() {
-                    let reduced = without_modifier_at(target, index);
-                    let Some(addition_probability) =
-                        addition_probability(base_item, &reduced, minimum_modifier_level, added)
-                    else {
+                    let reduced = without_modifier_at(target, index, Rarity::Rare);
+                    let Some(addition_probability) = addition_probability(
+                        base_item,
+                        &reduced,
+                        minimum_modifier_level,
+                        added,
+                        prefix_cap,
+                        suffix_cap,
+                    ) else {
                         continue;
                     };
 
-                    for (_, removed) in eligible_modifier_tiers(base_item, &reduced, 0) {
-                        let predecessor = with_modifier(&reduced, removed);
+                    for (_, removed) in
+                        eligible_modifier_tiers(base_item, &reduced, 0, prefix_cap, suffix_cap)
+                    {
+                        let predecessor = with_modifier(&reduced, removed, Rarity::Rare);
                         let removal_probability = 100.0 / predecessor.modifiers.len() as f64;
                         edges.push((
                             predecessor,
@@ -215,24 +394,26 @@ fn merge_edges_by_predecessor(edges: Vec<(ItemState, f64)>) -> Vec<(ItemState, f
     merged.into_values().collect()
 }
 
-fn without_modifier_at(item: &ItemState, index: usize) -> ItemState {
+fn without_modifier_at(item: &ItemState, index: usize, rarity: Rarity) -> ItemState {
     let mut modifiers = item.modifiers.clone();
     modifiers.remove(index);
     ItemState {
         item_level: item.item_level,
         base_item_id: item.base_item_id,
+        rarity,
         modifiers,
         sockets: item.sockets.clone(),
         probability: 0.0,
     }
 }
 
-fn with_modifier(item: &ItemState, modifier: StateModifier) -> ItemState {
+fn with_modifier(item: &ItemState, modifier: StateModifier, rarity: Rarity) -> ItemState {
     let mut modifiers = item.modifiers.clone();
     modifiers.push(modifier);
     ItemState {
         item_level: item.item_level,
         base_item_id: item.base_item_id,
+        rarity,
         modifiers,
         sockets: item.sockets.clone(),
         probability: 0.0,
@@ -244,8 +425,11 @@ fn addition_probability(
     predecessor: &ItemState,
     minimum_modifier_level: u8,
     added: StateModifier,
+    prefix_cap: u8,
+    suffix_cap: u8,
 ) -> Option<f64> {
-    let eligible = eligible_modifier_tiers(base_item, predecessor, minimum_modifier_level);
+    let eligible =
+        eligible_modifier_tiers(base_item, predecessor, minimum_modifier_level, prefix_cap, suffix_cap);
     let total_weight: f64 = eligible.iter().map(|(w, _)| *w as f64).sum();
     if total_weight <= 0.0 {
         return None;
@@ -276,6 +460,7 @@ fn remove_modifier_states(item: &ItemState) -> Vec<ItemState> {
             ItemState {
                 item_level: item.item_level,
                 base_item_id: item.base_item_id,
+                rarity: item.rarity,
                 modifiers,
                 sockets: item.sockets.clone(),
                 probability,
@@ -339,6 +524,7 @@ fn remove_modifier_states_for_annulment(
             ItemState {
                 item_level: item.item_level,
                 base_item_id: item.base_item_id,
+                rarity: item.rarity,
                 modifiers,
                 sockets: item.sockets.clone(),
                 probability,
@@ -387,6 +573,8 @@ fn eligible_modifier_tiers(
     base_item: &BaseItem,
     item: &ItemState,
     minimum_modifier_level: u8,
+    prefix_cap: u8,
+    suffix_cap: u8,
 ) -> Vec<(u16, StateModifier)> {
     let (prefix_count, suffix_count) = item.prefix_suffix_count(base_item);
 
@@ -428,8 +616,8 @@ fn eligible_modifier_tiers(
             eligible_tiers.into_iter().map(move |t| (md, t))
         })
         .filter_map(|(md, t)| {
-            if matches!(md.affix, Affix::Prefix) && prefix_count >= 3
-                || matches!(md.affix, Affix::Suffix) && suffix_count >= 3
+            if matches!(md.affix, Affix::Prefix) && prefix_count >= prefix_cap
+                || matches!(md.affix, Affix::Suffix) && suffix_count >= suffix_cap
             {
                 return None;
             }
@@ -457,8 +645,12 @@ fn add_modifier_states(
     base_item: &BaseItem,
     item: &ItemState,
     minimum_modifier_level: u8,
+    result_rarity: Rarity,
+    prefix_cap: u8,
+    suffix_cap: u8,
 ) -> Vec<ItemState> {
-    let possible_modifiers = eligible_modifier_tiers(base_item, item, minimum_modifier_level);
+    let possible_modifiers =
+        eligible_modifier_tiers(base_item, item, minimum_modifier_level, prefix_cap, suffix_cap);
 
     let total_weight: f64 = possible_modifiers.iter().map(|pm| pm.0 as f64).sum();
     if total_weight <= 0.0 {
@@ -473,6 +665,7 @@ fn add_modifier_states(
             ItemState {
                 item_level: item.item_level,
                 base_item_id: item.base_item_id,
+                rarity: result_rarity,
                 modifiers,
                 sockets: item.sockets.clone(),
                 probability: (pm.0 as f64 / total_weight) * 100f64,
@@ -505,6 +698,7 @@ pub struct StateModifier {
 pub struct ItemState {
     pub item_level: u8,
     pub base_item_id: BaseItemId,
+    pub rarity: Rarity,
     pub modifiers: Vec<StateModifier>,
     pub sockets: Vec<Option<Socketable>>,
     pub probability: f64,
@@ -540,6 +734,7 @@ impl ItemState {
         StateKey {
             base_item_id: self.base_item_id,
             item_level: self.item_level,
+            rarity: self.rarity,
             modifier_count: count as u8,
             modifiers,
         }
@@ -582,6 +777,7 @@ const MAX_STATE_MODIFIERS: usize = 6;
 pub struct StateKey {
     base_item_id: BaseItemId,
     item_level: u8,
+    rarity: Rarity,
     modifier_count: u8,
     modifiers: [(ModifierId, u8); MAX_STATE_MODIFIERS],
 }
@@ -593,13 +789,14 @@ impl StateKey {
 
 const MAX_EXPLORED_STATES: usize = 500_000;
 
-const SEARCHABLE_CURRENCIES: [Currency; 13] = [
+const SEARCHABLE_CURRENCIES: [Currency; 14] = [
     Currency::OrbOfTransmutation,
     Currency::GreaterOrbOfTransmutation,
     Currency::PerfectOrbOfTransmutation,
     Currency::OrbOfAugmentation,
     Currency::GreaterOrbOfAugmentation,
     Currency::PerfectOrbOfAugmentation,
+    Currency::RegalOrb,
     Currency::ExaltedOrb,
     Currency::GreaterExaltedOrb,
     Currency::PerfectExaltedOrb,
@@ -1187,13 +1384,14 @@ mod tests {
     use super::*;
     use crate::importer::load_poe_data_cached;
 
-    const ALL_NON_VAAL_CURRENCIES: [Currency; 13] = [
+    const ALL_NON_VAAL_CURRENCIES: [Currency; 14] = [
         Currency::OrbOfTransmutation,
         Currency::GreaterOrbOfTransmutation,
         Currency::PerfectOrbOfTransmutation,
         Currency::OrbOfAugmentation,
         Currency::GreaterOrbOfAugmentation,
         Currency::PerfectOrbOfAugmentation,
+        Currency::RegalOrb,
         Currency::ExaltedOrb,
         Currency::GreaterExaltedOrb,
         Currency::PerfectExaltedOrb,
@@ -1221,9 +1419,15 @@ mod tests {
             .unwrap();
         let context = CraftingContext::default();
 
+        // Treated as already Rare with 0 modifiers - not a reachable in-game
+        // state (Regal always adds exactly 1 modifier on the Magic->Rare
+        // transition), but this test is about backward/forward duality
+        // across modifier counts, not about rarity reachability, and Rare's
+        // affix cap exercises the richest modifier pool.
         let empty = ItemState {
             item_level: 82,
             base_item_id: vile_robe.id,
+            rarity: Rarity::Rare,
             modifiers: vec![],
             sockets: vec![],
             probability: 100.0,
@@ -1329,6 +1533,7 @@ mod tests {
         let start = ItemState {
             item_level: 82,
             base_item_id: vile_robe.id,
+            rarity: Rarity::Normal,
             modifiers: vec![],
             sockets: vec![],
             probability: 100.0,
@@ -1397,6 +1602,7 @@ mod tests {
         let start = ItemState {
             item_level: 82,
             base_item_id: vile_robe.id,
+            rarity: Rarity::Normal,
             modifiers: vec![],
             sockets: vec![],
             probability: 100.0,
@@ -1406,8 +1612,15 @@ mod tests {
             .into_iter()
             .next()
             .unwrap();
-        let target = Currency::OrbOfAugmentation
+        let after_augment = Currency::OrbOfAugmentation
             .forward(&poe_data, &after_transmute, &context)
+            .into_iter()
+            .next()
+            .unwrap();
+        // ChaosOrb only applies to Rare items - Regal it up first so this
+        // benchmark actually exercises ChaosOrb::backward.
+        let target = Currency::RegalOrb
+            .forward(&poe_data, &after_augment, &context)
             .into_iter()
             .next()
             .unwrap();
@@ -1441,6 +1654,7 @@ mod tests {
         let start = ItemState {
             item_level: 82,
             base_item_id: vile_robe.id,
+            rarity: Rarity::Normal,
             modifiers: vec![],
             sockets: vec![],
             probability: 100.0,
@@ -1519,6 +1733,7 @@ mod tests {
         let start = ItemState {
             item_level: 82,
             base_item_id: vile_robe.id,
+            rarity: Rarity::Rare,
             modifiers: vec![StateModifier {
                 modifier_id: starting_md.id,
                 tier: starting_md.tiers[0].tier,
@@ -1594,13 +1809,16 @@ mod tests {
         let empty = ItemState {
             item_level,
             base_item_id: vile_robe.id,
+            rarity: Rarity::Rare,
             modifiers: vec![],
             sockets: vec![],
             probability: 100.0,
         };
 
-        let mut distinct_suffixes: Vec<ModifierId> = eligible_modifier_tiers(vile_robe, &empty, 0)
-            .into_iter()
+        let (prefix_cap, suffix_cap) = rarity_affix_cap(vile_robe, Rarity::Rare);
+        let mut distinct_suffixes: Vec<ModifierId> =
+            eligible_modifier_tiers(vile_robe, &empty, 0, prefix_cap, suffix_cap)
+                .into_iter()
             .filter(|(_, sm)| matches!(vile_robe.modifier(sm.modifier_id).affix, Affix::Suffix))
             .map(|(_, sm)| sm.modifier_id)
             .collect();

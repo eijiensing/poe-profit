@@ -7,8 +7,8 @@ use inquire::{Confirm, CustomType, InquireError, MultiSelect, Select};
 use crate::{
     crafting_engine::{
         CraftedItem, CraftingGoal, Currency, ItemState, LoopAction, LoopSearchResult,
-        ModifierRequirement, Omen, PathSearchResult, StateModifier, find_loop_cost,
-        find_optimal_path,
+        ModifierRequirement, Omen, PathSearchResult, Rarity, StateModifier, find_loop_cost,
+        find_optimal_path, rarity_affix_cap,
     },
     importer::{Affix, BaseItem, ModifierDefinition, ModifierTier, ModifierType, PoeData, RollableValue},
 };
@@ -94,13 +94,14 @@ fn plan_exact_target(poe_data: &PoeData) -> Result<bool, InquireError> {
 /// Every currency `find_loop_cost` can be asked to loop with - mirrors
 /// `crafting_engine`'s own (private) `SEARCHABLE_CURRENCIES`, minus
 /// `VaalOrb` (not yet implemented - `forward`/`backward` both `todo!()`).
-const LOOP_CURRENCIES: [Currency; 13] = [
+const LOOP_CURRENCIES: [Currency; 14] = [
     Currency::OrbOfTransmutation,
     Currency::GreaterOrbOfTransmutation,
     Currency::PerfectOrbOfTransmutation,
     Currency::OrbOfAugmentation,
     Currency::GreaterOrbOfAugmentation,
     Currency::PerfectOrbOfAugmentation,
+    Currency::RegalOrb,
     Currency::ExaltedOrb,
     Currency::GreaterExaltedOrb,
     Currency::PerfectExaltedOrb,
@@ -211,8 +212,11 @@ fn build_crafting_goal(base_item: &BaseItem, item_level: u8) -> Result<CraftingG
     let mut requirements: Vec<ModifierRequirement> = Vec::new();
 
     loop {
+        // A goal is a predicate over a finished item, not tied to any one
+        // rarity, so it's built against `Rare`'s cap - the most permissive
+        // of the three and the rarity any fully-crafted item ends up as.
         let eligible: Vec<&ModifierDefinition> =
-            eligible_modifiers_for_ui(base_item, item_level, &[])
+            eligible_modifiers_for_ui(base_item, item_level, Rarity::Rare, &[])
                 .into_iter()
                 .filter(|md| !requirements.iter().any(|r| r.modifier_id == md.id))
                 .collect();
@@ -293,19 +297,21 @@ fn prompt_item_level() -> Result<u8, InquireError> {
         .prompt()
 }
 
-/// Interactively builds an `ItemState` by repeatedly picking a modifier
-/// family and then a tier for it, showing an updated preview of the item
-/// after every addition. Stops when the user picks "Done" or no further
-/// modifier can legally be added (affix caps reached).
+/// Interactively builds an `ItemState`: first the item's rarity (which fixes
+/// its affix cap), then repeatedly picking a modifier family and a tier for
+/// it, showing an updated preview after every addition. Stops when the user
+/// picks "Done" or no further modifier can legally be added (affix caps
+/// reached).
 fn build_item_state(
     poe_data: &PoeData,
     base_item: &BaseItem,
     item_level: u8,
 ) -> Result<ItemState, InquireError> {
+    let rarity = prompt_rarity()?;
     let mut modifiers: Vec<StateModifier> = Vec::new();
 
     loop {
-        let eligible = eligible_modifiers_for_ui(base_item, item_level, &modifiers);
+        let eligible = eligible_modifiers_for_ui(base_item, item_level, rarity, &modifiers);
         if eligible.is_empty() {
             println!("(No further modifiers can be added - affix caps reached.)");
             break;
@@ -346,6 +352,7 @@ fn build_item_state(
         let preview = ItemState {
             item_level,
             base_item_id: base_item.id,
+            rarity,
             modifiers: modifiers.clone(),
             sockets: Vec::new(),
             probability: 100.0,
@@ -357,10 +364,39 @@ fn build_item_state(
     Ok(ItemState {
         item_level,
         base_item_id: base_item.id,
+        rarity,
         modifiers,
         sockets: Vec::new(),
         probability: 100.0,
     })
+}
+
+struct RarityChoice(Rarity);
+
+impl fmt::Display for RarityChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", rarity_name(self.0))
+    }
+}
+
+fn prompt_rarity() -> Result<Rarity, InquireError> {
+    let choices = vec![
+        RarityChoice(Rarity::Normal),
+        RarityChoice(Rarity::Magic),
+        RarityChoice(Rarity::Rare),
+    ];
+    let choice = Select::new("Item rarity:", choices)
+        .with_starting_cursor(2)
+        .prompt()?;
+    Ok(choice.0)
+}
+
+fn rarity_name(rarity: Rarity) -> &'static str {
+    match rarity {
+        Rarity::Normal => "Normal",
+        Rarity::Magic => "Magic",
+        Rarity::Rare => "Rare",
+    }
 }
 
 /// Mirrors the crafting engine's own `eligible_modifier_tiers` affix-cap and
@@ -369,8 +405,11 @@ fn build_item_state(
 fn eligible_modifiers_for_ui<'a>(
     base_item: &'a BaseItem,
     item_level: u8,
+    rarity: Rarity,
     current: &[StateModifier],
 ) -> Vec<&'a ModifierDefinition> {
+    let (prefix_cap, suffix_cap) = rarity_affix_cap(base_item, rarity);
+
     let prefix_count = current
         .iter()
         .filter(|m| matches!(base_item.modifier(m.modifier_id).affix, Affix::Prefix))
@@ -393,10 +432,10 @@ fn eligible_modifiers_for_ui<'a>(
                 && matches!(md.affix, Affix::Prefix | Affix::Suffix)
         })
         .filter(move |md| {
-            if matches!(md.affix, Affix::Prefix) && prefix_count >= 3 {
+            if matches!(md.affix, Affix::Prefix) && prefix_count >= prefix_cap as usize {
                 return false;
             }
-            if matches!(md.affix, Affix::Suffix) && suffix_count >= 3 {
+            if matches!(md.affix, Affix::Suffix) && suffix_count >= suffix_cap as usize {
                 return false;
             }
             if md
@@ -470,6 +509,7 @@ fn currency_name(currency: Currency) -> &'static str {
         Currency::OrbOfAugmentation => "Orb of Augmentation",
         Currency::GreaterOrbOfAugmentation => "Greater Orb of Augmentation",
         Currency::PerfectOrbOfAugmentation => "Perfect Orb of Augmentation",
+        Currency::RegalOrb => "Regal Orb",
         Currency::ExaltedOrb => "Exalted Orb",
         Currency::GreaterExaltedOrb => "Greater Exalted Orb",
         Currency::PerfectExaltedOrb => "Perfect Exalted Orb",
@@ -522,7 +562,8 @@ pub fn print_item_state(poe_data: &PoeData, item: &ItemState) {
         })
         .collect();
 
-    print_box(&base_item.name, item.item_level, &modifier_texts);
+    let title = format!("{} ({})", base_item.name, rarity_name(item.rarity));
+    print_box(&title, item.item_level, &modifier_texts);
 }
 
 pub fn print_item(poe_data: &PoeData, crafted_item: &CraftedItem) {
