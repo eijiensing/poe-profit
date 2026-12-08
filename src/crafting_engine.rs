@@ -806,6 +806,29 @@ const SEARCHABLE_CURRENCIES: [Currency; 14] = [
     Currency::OrbOfAnnulment,
 ];
 
+// `SEARCHABLE_CURRENCIES` split so the two halves carry roughly even work:
+// the Chaos variants' `backward` is the one with genuinely combinatorial
+// cost (remove-then-readd over every modifier slot) - the rest are either
+// single-loop or an instant no-op for a mismatched rarity.
+const CHAOS_CURRENCIES: [Currency; 3] = [
+    Currency::ChaosOrb,
+    Currency::GreaterChaosOrb,
+    Currency::PerfectChaosOrb,
+];
+const REST_CURRENCIES: [Currency; 11] = [
+    Currency::OrbOfTransmutation,
+    Currency::GreaterOrbOfTransmutation,
+    Currency::PerfectOrbOfTransmutation,
+    Currency::OrbOfAugmentation,
+    Currency::GreaterOrbOfAugmentation,
+    Currency::PerfectOrbOfAugmentation,
+    Currency::RegalOrb,
+    Currency::ExaltedOrb,
+    Currency::GreaterExaltedOrb,
+    Currency::PerfectExaltedOrb,
+    Currency::OrbOfAnnulment,
+];
+
 /// Min-heap entry for Dijkstra over `-ln(probability)` "distance". Every edge
 /// probability is in `(0, 1]`, so every distance is non-negative - a
 /// probability-maximizing path is exactly a shortest `-ln` path, and standard
@@ -1094,18 +1117,32 @@ fn search(
             return PathSearchResult::SearchLimitReached;
         }
 
-        let edges = SEARCHABLE_CURRENCIES
-            .iter()
-            .flat_map(|&currency| {
-                currency
-                    .backward(poe_data, frontier.state_of(&key), &context)
-                    .into_iter()
-                    .filter(|(s, _)| {
-                        max_modifier_count.is_none_or(|cap| s.modifiers.len() as u8 <= cap)
-                    })
-                    .map(move |(s, p)| (currency, s, p))
-            })
-            .collect();
+        let compute_edges = |currencies: &[Currency]| -> Vec<(Currency, ItemState, f64)> {
+            currencies
+                .iter()
+                .flat_map(|&currency| {
+                    currency
+                        .backward(poe_data, frontier.state_of(&key), &context)
+                        .into_iter()
+                        .filter(|(s, _)| {
+                            max_modifier_count.is_none_or(|cap| s.modifiers.len() as u8 <= cap)
+                        })
+                        .map(move |(s, p)| (currency, s, p))
+                })
+                .collect()
+        };
+        // `rayon::join` runs the first closure on this thread and only hands
+        // the second one to another thread if one is actually idle and
+        // steals it - otherwise both just run here with no synchronization
+        // cost. `CHAOS_CURRENCIES`/`REST_CURRENCIES` are split so each side
+        // carries roughly the same amount of work (Chaos's remove-then-readd
+        // `backward` is the one genuinely combinatorial case; every other
+        // currency is a single loop or an instant no-op for a mismatched
+        // rarity) - an even split by item count left one side doing nearly
+        // all the work for Rare states, which made this slower, not faster.
+        let (mut edges, mut rest) =
+            rayon::join(|| compute_edges(&CHAOS_CURRENCIES), || compute_edges(&REST_CURRENCIES));
+        edges.append(&mut rest);
         frontier.relax_all(key, distance, edges);
     };
 
@@ -1637,6 +1674,66 @@ mod tests {
             elapsed.as_secs_f64() * 1000.0,
             FORWARD_CALLS.load(AtomicOrdering::Relaxed),
             CANDIDATES_GENERATED.load(AtomicOrdering::Relaxed),
+        );
+    }
+
+    #[test]
+    #[ignore = "manual benchmark, run with `cargo test --release -- --ignored --nocapture`"]
+    fn benchmark_heavy_exact_target_search() {
+        let poe_data = load_poe_data_cached("poec_data.json").expect("load poe data");
+        let vile_robe = poe_data
+            .base_items
+            .iter()
+            .find(|mbi| mbi.name == "Vile Robe")
+            .unwrap();
+        let context = CraftingContext::default();
+
+        let mut target = ItemState {
+            item_level: 82,
+            base_item_id: vile_robe.id,
+            rarity: Rarity::Normal,
+            modifiers: vec![],
+            sockets: vec![],
+            probability: 100.0,
+        };
+        target = Currency::OrbOfTransmutation
+            .forward(&poe_data, &target, &context)
+            .into_iter()
+            .next()
+            .unwrap();
+        target = Currency::RegalOrb
+            .forward(&poe_data, &target, &context)
+            .into_iter()
+            .next()
+            .unwrap();
+        for _ in 0..2 {
+            target = Currency::ExaltedOrb
+                .forward(&poe_data, &target, &context)
+                .into_iter()
+                .next()
+                .unwrap();
+        }
+        println!("[benchmark] target has {} modifiers", target.modifiers.len());
+
+        let start = ItemState {
+            item_level: 82,
+            base_item_id: vile_robe.id,
+            rarity: Rarity::Normal,
+            modifiers: vec![],
+            sockets: vec![],
+            probability: 100.0,
+        };
+
+        reset_perf_counters();
+        let began = std::time::Instant::now();
+        let result = find_bounded_path(&poe_data, &start, &target, 0);
+        let elapsed = began.elapsed();
+
+        println!(
+            "[benchmark] bounded(+0) search: {:.1}ms, states_explored={}, outcome={:?}",
+            elapsed.as_secs_f64() * 1000.0,
+            STATES_EXPLORED.load(AtomicOrdering::Relaxed),
+            matches!(result, PathSearchResult::Bounded { .. }),
         );
     }
 
