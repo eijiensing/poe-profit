@@ -66,6 +66,8 @@ pub enum Currency {
     GreaterOrbOfAugmentation,
     PerfectOrbOfAugmentation,
     RegalOrb,
+    GreaterRegalOrb,
+    PerfectRegalOrb,
     ExaltedOrb,
     GreaterExaltedOrb,
     PerfectExaltedOrb,
@@ -86,6 +88,8 @@ impl Currency {
             Currency::GreaterOrbOfAugmentation => 44,
             Currency::PerfectOrbOfAugmentation => 70,
             Currency::RegalOrb => 0,
+            Currency::GreaterRegalOrb => 35,
+            Currency::PerfectRegalOrb => 50,
             Currency::ExaltedOrb => 0,
             Currency::GreaterExaltedOrb => 35,
             Currency::PerfectExaltedOrb => 50,
@@ -139,7 +143,7 @@ impl Currency {
                     suffix_cap,
                 )
             }
-            Currency::RegalOrb => {
+            Currency::RegalOrb | Currency::GreaterRegalOrb | Currency::PerfectRegalOrb => {
                 if item.rarity != Rarity::Magic {
                     return Vec::new();
                 }
@@ -273,7 +277,7 @@ impl Currency {
                     })
                     .collect()
             }
-            Currency::RegalOrb => {
+            Currency::RegalOrb | Currency::GreaterRegalOrb | Currency::PerfectRegalOrb => {
                 if target.rarity != Rarity::Rare {
                     return Vec::new();
                 }
@@ -789,7 +793,7 @@ impl StateKey {
 
 const MAX_EXPLORED_STATES: usize = 500_000;
 
-const SEARCHABLE_CURRENCIES: [Currency; 14] = [
+const SEARCHABLE_CURRENCIES: [Currency; 16] = [
     Currency::OrbOfTransmutation,
     Currency::GreaterOrbOfTransmutation,
     Currency::PerfectOrbOfTransmutation,
@@ -797,6 +801,8 @@ const SEARCHABLE_CURRENCIES: [Currency; 14] = [
     Currency::GreaterOrbOfAugmentation,
     Currency::PerfectOrbOfAugmentation,
     Currency::RegalOrb,
+    Currency::GreaterRegalOrb,
+    Currency::PerfectRegalOrb,
     Currency::ExaltedOrb,
     Currency::GreaterExaltedOrb,
     Currency::PerfectExaltedOrb,
@@ -815,7 +821,7 @@ const CHAOS_CURRENCIES: [Currency; 3] = [
     Currency::GreaterChaosOrb,
     Currency::PerfectChaosOrb,
 ];
-const REST_CURRENCIES: [Currency; 11] = [
+const REST_CURRENCIES: [Currency; 13] = [
     Currency::OrbOfTransmutation,
     Currency::GreaterOrbOfTransmutation,
     Currency::PerfectOrbOfTransmutation,
@@ -823,6 +829,8 @@ const REST_CURRENCIES: [Currency; 11] = [
     Currency::GreaterOrbOfAugmentation,
     Currency::PerfectOrbOfAugmentation,
     Currency::RegalOrb,
+    Currency::GreaterRegalOrb,
+    Currency::PerfectRegalOrb,
     Currency::ExaltedOrb,
     Currency::GreaterExaltedOrb,
     Currency::PerfectExaltedOrb,
@@ -1421,7 +1429,7 @@ mod tests {
     use super::*;
     use crate::importer::load_poe_data_cached;
 
-    const ALL_NON_VAAL_CURRENCIES: [Currency; 14] = [
+    const ALL_NON_VAAL_CURRENCIES: [Currency; 16] = [
         Currency::OrbOfTransmutation,
         Currency::GreaterOrbOfTransmutation,
         Currency::PerfectOrbOfTransmutation,
@@ -1429,6 +1437,8 @@ mod tests {
         Currency::GreaterOrbOfAugmentation,
         Currency::PerfectOrbOfAugmentation,
         Currency::RegalOrb,
+        Currency::GreaterRegalOrb,
+        Currency::PerfectRegalOrb,
         Currency::ExaltedOrb,
         Currency::GreaterExaltedOrb,
         Currency::PerfectExaltedOrb,

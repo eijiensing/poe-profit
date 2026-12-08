@@ -94,7 +94,7 @@ fn plan_exact_target(poe_data: &PoeData) -> Result<bool, InquireError> {
 /// Every currency `find_loop_cost` can be asked to loop with - mirrors
 /// `crafting_engine`'s own (private) `SEARCHABLE_CURRENCIES`, minus
 /// `VaalOrb` (not yet implemented - `forward`/`backward` both `todo!()`).
-const LOOP_CURRENCIES: [Currency; 14] = [
+const LOOP_CURRENCIES: [Currency; 16] = [
     Currency::OrbOfTransmutation,
     Currency::GreaterOrbOfTransmutation,
     Currency::PerfectOrbOfTransmutation,
@@ -102,6 +102,8 @@ const LOOP_CURRENCIES: [Currency; 14] = [
     Currency::GreaterOrbOfAugmentation,
     Currency::PerfectOrbOfAugmentation,
     Currency::RegalOrb,
+    Currency::GreaterRegalOrb,
+    Currency::PerfectRegalOrb,
     Currency::ExaltedOrb,
     Currency::GreaterExaltedOrb,
     Currency::PerfectExaltedOrb,
@@ -510,6 +512,8 @@ fn currency_name(currency: Currency) -> &'static str {
         Currency::GreaterOrbOfAugmentation => "Greater Orb of Augmentation",
         Currency::PerfectOrbOfAugmentation => "Perfect Orb of Augmentation",
         Currency::RegalOrb => "Regal Orb",
+        Currency::GreaterRegalOrb => "Greater Regal Orb",
+        Currency::PerfectRegalOrb => "Perfect Regal Orb",
         Currency::ExaltedOrb => "Exalted Orb",
         Currency::GreaterExaltedOrb => "Greater Exalted Orb",
         Currency::PerfectExaltedOrb => "Perfect Exalted Orb",
