@@ -78,4 +78,24 @@ Rather than merging the two searches, extend `find_loop_cost`'s output to
 reconstruct a representative *path*: walk the converged greedy policy forward
 from `start` once. That gives a concrete currency sequence for the common
 case (no bad rolls) without attempting to unify two algorithms built on
-incompatible invariants.
+incompatible invariants. (Implemented as `reconstruct_representative_path`.)
+
+## Future work: phase-aware combination
+
+The TUI's search action (`tui::App::run_search`) currently runs both
+searches independently against the same built items and shows both answers -
+it does not combine them. Real crafting strategies often *are* a combination:
+reach a partial goal via a retry loop, then switch to a deterministic finish
+once that goal is hit, to avoid risking the progress a retry loop already
+made. For example, fracture a prefix, Chaos-spam until two good suffixes
+land, then Omen of Whittling + Exalt to lock in the rest without risking
+those two suffixes (see
+<https://poe2fun.com/guides/poe2-chaos-orb-crafting-when-to-stop>).
+
+Automating that - deciding *where* the loop-vs-deterministic phase boundary
+goes for an arbitrary goal - is a genuinely different, harder problem than
+either search alone: it's closer to matching the goal's shape against a
+library of known strategy *templates* (fracture-and-spam, exalt-slam-and-
+prune, etc.) than to a single search algorithm. Not attempted here; flagged
+as a real direction if the two-answers-side-by-side UI turns out to be
+insufficient in practice.

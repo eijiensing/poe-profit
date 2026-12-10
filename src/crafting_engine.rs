@@ -1185,8 +1185,17 @@ pub struct LoopAction {
 pub enum LoopSearchResult {
     /// The expected number of applications of each `actions[i]`, playing
     /// whichever action minimizes expected remaining applications at every
-    /// state reached along the way.
-    Converged { expected_action_counts: Vec<f64> },
+    /// state reached along the way, plus one concrete currency sequence
+    /// illustrating that policy: `representative_path` walks it forward from
+    /// `start` once, assuming every roll lands on its best possible outcome
+    /// (see `reconstruct_representative_path`). It's empty iff `start`
+    /// already satisfies `goal`. A real attempt can still need retries this
+    /// path doesn't show - `expected_action_counts` is the real answer to
+    /// "how much will this cost", this is just "what does it look like".
+    Converged {
+        expected_action_counts: Vec<f64>,
+        representative_path: Vec<(LoopAction, ItemState)>,
+    },
     /// No policy over `actions` reaches a state satisfying `goal` from
     /// `start` with probability 1 - proven exactly, not by a heuristic
     /// cutoff. Two distinct proofs land here: either no discovered state
@@ -1247,6 +1256,7 @@ pub fn find_loop_cost(
     if goal.is_satisfied(start) {
         return LoopSearchResult::Converged {
             expected_action_counts: vec![0.0; actions.len()],
+            representative_path: Vec::new(),
         };
     }
 
@@ -1383,6 +1393,9 @@ pub fn find_loop_cost(
         }
     }
 
+    let representative_path =
+        reconstruct_representative_path(&discovered, &values, &policy, actions, start_key);
+
     // Expected visitation counts per action under the now-fixed policy:
     // Count[goal] = 0, Count[s] = e_{policy[s]} + sum_s' P(s'|s,policy[s]) Count[s'].
     let mut counts: HashMap<StateKey, Vec<f64>> = discovered
@@ -1417,11 +1430,49 @@ pub fn find_loop_cost(
         if max_delta < LOOP_VALUE_ITERATION_EPSILON {
             return LoopSearchResult::Converged {
                 expected_action_counts: counts[&start_key].clone(),
+                representative_path,
             };
         }
     }
 
     LoopSearchResult::SearchLimitReached
+}
+
+/// Walks the converged greedy `policy` forward from `start_key` once,
+/// picking at each state the on-policy action and then whichever of its
+/// successors has the lowest remaining expected cost (`values`) - i.e. the
+/// outcome as if every roll landed the best possible way.
+///
+/// This always terminates without needing a step cap or a visited-state
+/// check: from the Bellman equation `find_loop_cost` already solved,
+/// `V[s] = 1 + sum_s' P(s'|s,a) V[s']`, so the weighted average
+/// `sum_s' P(s'|s,a) V[s']` equals `V[s] - 1 < V[s]` - a weighted average
+/// below `V[s]` means at least one successor must itself have
+/// `V[s'] < V[s]`. Picking that minimum-value successor every step strictly
+/// decreases `V` along the walk, so it can never revisit a state and must
+/// reach a (zero-value) goal state within `discovered.len()` steps.
+fn reconstruct_representative_path(
+    discovered: &HashMap<StateKey, LoopState>,
+    values: &HashMap<StateKey, f64>,
+    policy: &HashMap<StateKey, usize>,
+    actions: &[LoopAction],
+    start_key: StateKey,
+) -> Vec<(LoopAction, ItemState)> {
+    let mut path = Vec::new();
+    let mut current = start_key;
+    while !discovered[&current].is_goal {
+        let &action_index = policy.get(&current).expect(
+            "a state reached from a finite-value start must itself have finite value and a policy entry",
+        );
+        let action_edges = &discovered[&current].edges[action_index];
+        let &(next_key, _) = action_edges
+            .iter()
+            .min_by(|(s1, _), (s2, _)| values[s1].partial_cmp(&values[s2]).unwrap())
+            .expect("on-policy action has at least one successor");
+        path.push((actions[action_index], discovered[&next_key].item.clone()));
+        current = next_key;
+    }
+    path
 }
 
 #[cfg(test)]
@@ -1883,6 +1934,7 @@ mod tests {
 
         let LoopSearchResult::Converged {
             expected_action_counts,
+            ..
         } = result
         else {
             panic!("expected a converged result, got {result:?}");
@@ -1971,6 +2023,7 @@ mod tests {
         ];
         let LoopSearchResult::Converged {
             expected_action_counts,
+            ..
         } = find_loop_cost(&poe_data, &empty, &goal, &exalt_and_whittling_annul)
         else {
             panic!("adding Whittling + Annulment should turn this into a convergent loop");
